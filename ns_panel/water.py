@@ -23,7 +23,11 @@ MAX_AGE = timedelta(hours=48)
 MAX_PHRASE_LENGTH = 80
 MAX_PHRASES = 20
 MIN_PHRASES = 2
-STOP_WORDS = ("上限", "评论过", "太频繁", "重复")
+MAX_WATER_PAGES = 5
+# 站点一天的次数到顶。这条不能靠把面板数字调大绕过去。
+STOP_WORDS = ("上限",)
+# 这一帖发过了，或这句话重复。换下一帖，不要把当天停掉。
+SKIP_WORDS = ("评论过", "重复")
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,7 @@ class CommentOutcome:
     ok: bool
     stop_today: bool
     message: str
+    skip_post: bool = False
 
 
 def resolve_water_board(raw: str | None) -> str:
@@ -50,8 +55,20 @@ def resolve_water_board(raw: str | None) -> str:
     return _board_slug(text)
 
 
-def water_path(slug: str) -> str:
-    return f"/categories/{resolve_water_board(slug)}"
+def water_path(slug: str, page: int = 1) -> str:
+    base = f"/categories/{resolve_water_board(slug)}"
+    try:
+        number = int(page or 1)
+    except (TypeError, ValueError):
+        number = 1
+    if number <= 1:
+        return base
+    return f"{base}?page={number}"
+
+
+def later_page_missing(exc: Exception) -> bool:
+    text = str(exc)
+    return "HTTP 404" in text or "HTTP 400" in text
 
 
 def water_board_name(slug: str) -> str:
@@ -101,11 +118,12 @@ def describe_comment(payload) -> CommentOutcome:
     message = str(payload.get("message") or payload.get("msg") or "").strip()
     success = payload.get("success")
     ok = success is True or success == 1 or str(success).lower() in ("true", "1")
-    stop = any(word in message for word in STOP_WORDS)
     if ok:
-        return CommentOutcome(True, stop, message or "评论成功")
-    if stop:
+        return CommentOutcome(True, False, message or "评论成功")
+    if any(word in message for word in STOP_WORDS):
         return CommentOutcome(False, True, message or "今天先停")
+    if any(word in message for word in SKIP_WORDS):
+        return CommentOutcome(False, False, message or "这条先跳过", True)
     return CommentOutcome(False, False, message or "评论没有成功")
 
 
@@ -187,15 +205,24 @@ def pick_water_target(
     return None
 
 
+def configured_daily(store) -> int:
+    try:
+        value = int(store.get_setting("water_daily") or str(DEFAULT_DAILY))
+    except (TypeError, ValueError):
+        value = DEFAULT_DAILY
+    return max(1, min(value, MAX_DAILY))
+
+
 def water_status_line(store, now: datetime | None = None) -> str:
     if (store.get_setting("water_enabled") or "0") != "1":
         return "关着"
+    cap = configured_daily(store)
     today = (now or datetime.now()).date().isoformat()
     if store.get_state("water_day") != today:
-        return "今天还没有"
+        return f"设了 {cap} 条，今天还没有"
     count = store.get_state("water_count") or "0"
     result = (store.get_state("water_result") or "").replace("\n", " ")
-    parts = [f"成功 {count} 条"]
+    parts = [f"设了 {cap} 条，成功 {count} 条"]
     if result:
         parts.append(result)
     if store.get_state("water_stopped") != "1":

@@ -40,6 +40,7 @@ from ns_panel.water import (
     parse_phrases,
     parse_water_board,
     pick_water_target,
+    water_path,
 )
 from ns_panel.nodeseek import NodeSeekClient
 from ns_panel.pages import notification_path
@@ -238,11 +239,20 @@ class FakeClient:
             raise self.box["checkin_error"]
         return self.box.get("checkin", {"success": True, "message": "签到成功", "gain": 5})
 
-    def list_water_targets(self, board=None):
+    def list_water_targets(self, board=None, page=1):
         self.box["water_list_calls"] = self.box.get("water_list_calls", 0) + 1
         self.box.setdefault("water_boards", []).append(board)
-        if self.box.get("water_list_error"):
+        self.box.setdefault("water_pages", []).append(page)
+        if self.box.get("water_list_error") and page == 1:
             raise self.box["water_list_error"]
+        page_error = self.box.get("water_page_error")
+        if page_error and page == page_error[0]:
+            raise page_error[1]
+        pages = self.box.get("water_target_pages")
+        if isinstance(pages, dict):
+            return list(pages.get(page) or [])
+        if page > 1:
+            return []
         return list(self.box.get("water_targets") or [])
 
     def comment(self, post_id, content):
@@ -737,6 +747,47 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(self.box["comments"][1], (17, "学习了"))
         self.assertEqual(self.store.get_state("water_stopped"), "1")
         self.assertEqual(self.store.get_state("water_count"), "2")
+
+    def test_water_uses_the_next_page_after_the_first_page_is_done(self):
+        self._arm_water("12")
+        now = datetime(2026, 11, 26, 9, 0)
+        self.box["water_target_pages"] = {
+            1: [WaterTarget(11, "第一页", 4, now)],
+            2: [WaterTarget(21, "第二页", 5, now)],
+        }
+        self.store.set_state("water_day", "2026-11-26")
+        self.store.set_state("water_count", "1")
+        self.store.set_state("water_ids", "11")
+        self.monitor._maybe_water()
+        self.assertEqual(self.box["comments"], [(21, "路过看看")])
+        self.assertEqual(self.store.get_state("water_count"), "2")
+        self.assertIsNone(self.store.get_state("water_stopped"))
+        self.assertIn(2, self.box["water_pages"])
+
+    def test_water_skips_an_already_commented_post_and_continues(self):
+        self._arm_water("3")
+        now = datetime(2026, 11, 26, 9, 0)
+        self.box["water_targets"] = [
+            WaterTarget(15, "评论过的", 5, now),
+            WaterTarget(17, "下一帖", 8, now),
+        ]
+        self.box["comment_payload"] = [
+            {"success": False, "message": "你已经评论过了"},
+            {"success": True, "message": "评论成功"},
+        ]
+        self.monitor._maybe_water()
+        self.assertEqual([item[0] for item in self.box["comments"]], [15, 17])
+        self.assertEqual(self.store.get_state("water_count"), "1")
+        self.assertIsNone(self.store.get_state("water_stopped"))
+        self.assertIn("15", self.store.get_state("water_ids"))
+
+    def test_water_too_frequent_waits_instead_of_stopping_for_the_day(self):
+        self._arm_water("12")
+        self.box["comment_payload"] = {"success": False, "message": "评论太频繁，请稍后再试"}
+        self.monitor._maybe_water()
+        self.assertIsNone(self.store.get_state("water_stopped"))
+        self.assertEqual(self.store.get_state("water_count") or "0", "0")
+        self.assertIn("太频繁", self.store.get_state("water_last_error"))
 
     def test_baseline_reads_only_first_page(self):
         self.box["mention_payloads"] = {
@@ -1242,8 +1293,16 @@ class WaterParseTest(unittest.TestCase):
         stopped = describe_comment({"success": False, "message": "今日水贴次数已达上限"})
         self.assertTrue(stopped.stop_today)
         self.assertFalse(stopped.ok)
-        for word in ("评论过", "太频繁", "重复"):
-            self.assertTrue(describe_comment({"success": False, "message": word}).stop_today)
+        skipped = describe_comment({"success": False, "message": "你已经评论过了"})
+        self.assertTrue(skipped.skip_post)
+        self.assertFalse(skipped.stop_today)
+        repeated = describe_comment({"success": False, "message": "内容重复"})
+        self.assertTrue(repeated.skip_post)
+        slow = describe_comment({"success": False, "message": "评论太频繁"})
+        self.assertFalse(slow.stop_today)
+        self.assertFalse(slow.skip_post)
+        self.assertEqual(water_path("meaningless"), "/categories/meaningless")
+        self.assertEqual(water_path("日常", 2), "/categories/daily?page=2")
         retry = describe_comment({"success": False, "message": "请稍后再试"})
         self.assertFalse(retry.ok)
         self.assertFalse(retry.stop_today)
@@ -1800,7 +1859,7 @@ class UpgradeTest(unittest.TestCase):
         self.assertIn("nodeseek-pm:0.7.12", once)
         self.assertNotIn("0.7.11", once)
         compose = (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text(encoding="utf-8")
-        self.assertIn("image: nodeseek-pm:0.7.13", compose)
+        self.assertIn("image: nodeseek-pm:0.7.14", compose)
         self.assertIn("pull_policy: never", compose)
         self.assertIn("/var/run/docker.sock:/var/run/docker.sock", compose)
         watch = compose.split("nodeseek-watch:", 1)[1]

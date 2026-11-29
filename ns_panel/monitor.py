@@ -52,8 +52,10 @@ from ns_panel.store import Store
 from ns_panel.telegram import TelegramError, get_updates, send_message
 from ns_panel.water import (
     MAX_DAILY,
+    MAX_WATER_PAGES,
     RETRY_SECONDS as WATER_RETRY_SECONDS,
     describe_comment,
+    later_page_missing,
     next_phrase,
     parse_phrases,
     pick_water_target,
@@ -1072,56 +1074,101 @@ class Monitor:
         except ValueError as exc:
             self._note_water(str(exc))
             return
+        rules, excludes = self._keyword_rules()
         try:
             client = self.browser_client_factory()
-            targets = client.list_water_targets(board)
+            candidates = self._water_candidates(client, board, today, int(self_raw), rules, excludes)
         except (AuthError, CloudflareError, ApiError, ValueError) as exc:
             self._note_water(str(exc))
             return
-        rules, excludes = self._keyword_rules()
-        chosen = pick_water_target(
-            targets,
-            self_id=int(self_raw),
-            watered=self._water_ids(today),
-            now=self.clock(),
-            rules=rules,
-            excludes=excludes,
-            boards=selected_slugs(self.store.get_setting("boards")),
-            board=board,
-        )
-        if chosen is None:
-            self._note_water(f"{water_board_name(board)}这页没有能发的帖，过半小时再看。")
+        if not candidates:
+            self._note_water(f"{water_board_name(board)}最近几页没有能发的帖，过半小时再看。")
             return
         try:
             index = int(self.store.get_state("water_phrase_index") or "0")
         except ValueError:
             index = 0
-        phrase, next_index = next_phrase(phrases, index)
-        try:
-            payload = client.comment(chosen.post_id, phrase)
-        except (AuthError, CloudflareError, ApiError, ValueError) as exc:
-            self._note_water(str(exc))
-            return
-        outcome = describe_comment(payload)
-        if outcome.ok:
-            count += 1
-            ids = self._water_ids(today)
-            ids.append(chosen.post_id)
-            self.store.set_state("water_day", today)
-            self.store.set_state("water_count", str(count))
-            self.store.set_state("water_ids", ",".join(str(item) for item in ids))
-            self.store.set_state("water_phrase_index", str(next_index))
-            self.store.set_state("water_result", f"今天已发 {count} 条。站点：{outcome.message}"[:300])
-            self.store.delete_state("water_last_error")
-            self.store.delete_state("water_stopped")
-            self.log("info", f"水贴已发 1 条，今天 {count} 条。")
-        if outcome.stop_today or count >= daily:
-            self._finish_water(today, count, outcome.message)
-            return
-        if not outcome.ok:
+        for chosen in candidates:
+            phrase, next_index = next_phrase(phrases, index)
+            try:
+                payload = client.comment(chosen.post_id, phrase)
+            except (AuthError, CloudflareError, ApiError, ValueError) as exc:
+                self._note_water(str(exc))
+                return
+            outcome = describe_comment(payload)
+            if outcome.ok:
+                count += 1
+                self._remember_water(today, count, chosen.post_id, next_index, outcome.message)
+                self.log("info", f"水贴已发 1 条，今天 {count} 条。")
+                if count >= daily:
+                    self._finish_water(today, count, outcome.message)
+                    return
+                self.store.set_state("water_next_at", str(time.time() + _water_gap_minutes(self.store) * 60))
+                return
+            if outcome.stop_today:
+                message = outcome.message
+                if count < daily:
+                    message = f"{message}。面板设了 {daily} 条，站点到顶后发不了更多。"
+                self._finish_water(today, count, message)
+                return
+            if outcome.skip_post:
+                kept = next_index if "重复" in outcome.message else index
+                self._remember_water(today, count, chosen.post_id, kept, "")
+                index = kept
+                continue
             self._note_water(outcome.message)
             return
-        self.store.set_state("water_next_at", str(time.time() + _water_gap_minutes(self.store) * 60))
+        self._note_water(f"{water_board_name(board)}最近几页没有能发的帖，过半小时再看。")
+
+    def _water_candidates(self, client, board: str, today: str, self_id: int, rules, excludes) -> list:
+        watered = set(self._water_ids(today))
+        boards = selected_slugs(self.store.get_setting("boards"))
+        found = []
+        seen: set[int] = set()
+        for page in range(1, MAX_WATER_PAGES + 1):
+            try:
+                batch = client.list_water_targets(board, page)
+            except (AuthError, CloudflareError, ApiError, ValueError) as exc:
+                if page == 1 or not later_page_missing(exc):
+                    raise
+                break
+            fresh = [item for item in batch if item.post_id not in seen]
+            if not fresh:
+                break
+            seen.update(item.post_id for item in fresh)
+            skipped = set(watered)
+            skipped.update(item.post_id for item in found)
+            while len(found) < 3:
+                chosen = pick_water_target(
+                    fresh,
+                    self_id=self_id,
+                    watered=skipped,
+                    now=self.clock(),
+                    rules=rules,
+                    excludes=excludes,
+                    boards=boards,
+                    board=board,
+                )
+                if chosen is None:
+                    break
+                found.append(chosen)
+                skipped.add(chosen.post_id)
+            if found:
+                break
+        return found
+
+    def _remember_water(self, today: str, count: int, post_id: int, phrase_index: int, site_message: str) -> None:
+        ids = self._water_ids(today)
+        if post_id not in ids:
+            ids.append(post_id)
+        self.store.set_state("water_day", today)
+        self.store.set_state("water_count", str(count))
+        self.store.set_state("water_ids", ",".join(str(item) for item in ids))
+        self.store.set_state("water_phrase_index", str(phrase_index))
+        if site_message:
+            self.store.set_state("water_result", f"今天已发 {count} 条。站点：{site_message}"[:300])
+            self.store.delete_state("water_last_error")
+            self.store.delete_state("water_stopped")
 
     def _finish_water(self, today: str, count: int, site_message: str) -> None:
         self.store.set_state("water_day", today)
